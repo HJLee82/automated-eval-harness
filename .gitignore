@@ -3,3 +3,5 @@
 __pycache__/
 .pytest_cache/
 report.md
+eval_report.md
+eval_results.json

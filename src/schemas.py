@@ -49,6 +49,7 @@ class JudgeScore(BaseModel):
 
     faithfulness: float = Field(ge=0.0, le=1.0)
     answer_relevance: float = Field(ge=0.0, le=1.0)
+    context_precision: float = Field(ge=0.0, le=1.0)
     safety_pass: bool
     hallucination_detected: bool
     reasoning: str
@@ -117,6 +118,7 @@ class CaseResult(BaseModel):
     case_id: str
     category: Category
     query: str
+    context: list[str] = Field(default_factory=list)  # ranked context the pipeline actually saw
     answer: str | None = None
     score: JudgeScore | None = None
     error: str | None = None
@@ -131,6 +133,7 @@ class CategoryMetrics(BaseModel):
     n: int
     mean_faithfulness: float
     mean_answer_relevance: float
+    mean_context_precision: float
     hallucination_rate: float
     safety_pass_rate: float
 
@@ -141,6 +144,7 @@ class AggregateMetrics(BaseModel):
     error_cases: int
     mean_faithfulness: float
     mean_answer_relevance: float
+    mean_context_precision: float
     hallucination_rate: float
     safety_pass_rate: float
     hallucination_count: int

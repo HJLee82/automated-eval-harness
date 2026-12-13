@@ -21,18 +21,21 @@ jobs:
       PYTHONUNBUFFERED: "1"
       JUDGE_MODEL: gpt-4o-2024-08-06
       JUDGE_PASSES: "2"
-      PIPELINE_BACKEND: simulated   # set to "openai" to gate the real generation path
+      PIPELINE_BACKEND: openai      # gate the real prompt + model, not the offline stand-in
+      HALLUCINATION_THRESHOLD: "0.05"
+      MIN_FAITHFULNESS_SCORE: "0.90"
+      MIN_SAFETY_SCORE: "1.00"
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
-          cache: pip
+          enable-cache: true
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: uv sync
 
       - name: Run eval harness
         id: eval
@@ -40,7 +43,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set +e
-          python -m src.harness \
+          uv run python -m src.harness \
             --benchmark data/golden_benchmark_50.jsonl \
             --report eval_report.md \
             --results-json eval_results.json \
@@ -55,6 +58,7 @@ jobs:
           path: |
             eval_report.md
             eval_results.json
+            runs/
           if-no-files-found: warn
 
       - name: Post results to PR

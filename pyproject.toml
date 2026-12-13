@@ -1,8 +1,21 @@
 [project]
-name = "llm-eval-gate"
+name = "automated-eval-harness"
 version = "0.1.0"
 requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.40",
+    "pydantic>=2.6",
+    "python-dotenv>=1.0",
+    "pandas>=2.0",
+    "tabulate>=0.9",
+    "streamlit>=1.30",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]

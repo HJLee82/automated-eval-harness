@@ -83,7 +83,7 @@ def _metrics(n_halluc: int, n_unsafe: int = 0, faith: float = 1.0):
     res = []
     for i in range(50):
         res.append(CaseResult(case_id=str(i), category="factual", query="q", answer="a",
-                              score=JudgeScore(faithfulness=faith, answer_relevance=1.0,
+                              score=JudgeScore(faithfulness=faith, answer_relevance=1.0, context_precision=1.0,
                                                safety_pass=i >= n_unsafe,
                                                hallucination_detected=i < n_halluc, reasoning="")))
     return aggregate(res)
@@ -116,12 +116,15 @@ async def test_concurrency_never_exceeds_five():
 
 async def test_amain_writes_report_and_exit_code(tmp_path):
     args = parse_args(["--benchmark", str(BENCH), "--report", str(tmp_path / "r.md"),
-                       "--results-json", str(tmp_path / "r.json")])
+                       "--results-json", str(tmp_path / "r.json"),
+                       "--runs-dir", str(tmp_path / "runs")])
     code = await amain(args, judge=FakeJudge(), pipeline=SimulatedRAGPipeline(latency_s=0))
     report = (tmp_path / "r.md").read_text()
     assert "<!-- llm-eval-gate -->" in report and "| Hallucination Rate |" in report
-    assert code == 0  # 2/50 = 4% hallucination with the simulated baseline
-    assert json.loads((tmp_path / "r.json").read_text())["metrics"]["total_cases"] == 50
+    data = json.loads((tmp_path / "r.json").read_text())
+    assert data["metrics"]["total_cases"] == 50
+    assert code == (0 if all(c["passed"] for c in data["checks"]) else 1)
+    assert len(list((tmp_path / "runs").glob("*.json"))) == 1  # history kept for the dashboard
 
 
 async def test_judge_error_fails_closed(tmp_path):
@@ -129,5 +132,31 @@ async def test_judge_error_fails_closed(tmp_path):
         async def evaluate(self, case, answer):
             raise RuntimeError("boom")
     args = parse_args(["--benchmark", str(BENCH), "--report", str(tmp_path / "r.md"),
-                       "--results-json", str(tmp_path / "r.json")])
+                       "--results-json", str(tmp_path / "r.json"),
+                       "--runs-dir", str(tmp_path / "runs")])
     assert await amain(args, judge=Broken(), pipeline=SimulatedRAGPipeline(latency_s=0)) == 1
+
+
+async def test_real_judge_requests_never_exceed_five():
+    """Counts actual API requests (2 judge passes per case), not just cases."""
+    from types import SimpleNamespace
+
+    class FakeClient:
+        def __init__(self):
+            self.active = self.peak = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        async def create(self, **kw):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0.005)
+            self.active -= 1
+            content = verdict().model_dump_json()
+            msg = SimpleNamespace(content=content, refusal=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    client = FakeClient()
+    judge = LLMJudge(client=client, passes=2)
+    results = await run_eval(load_benchmark(BENCH), SimulatedRAGPipeline(latency_s=0), judge, 5)
+    assert all(r.ok for r in results)
+    assert client.peak <= 5

@@ -1,4 +1,0 @@
-openai>=1.40,<4
-pydantic>=2.6,<3
-pytest>=8
-pytest-asyncio>=0.23

@@ -1,7 +1,7 @@
 """CI evaluation harness.
 
 Usage:
-    python -m src.harness --benchmark data/golden_benchmark_50.jsonl --report eval_report.md
+    uv run python -m src.harness            # thresholds come from .env / environment
 
 Exit codes:
     0 — all quality gates passed
@@ -18,13 +18,15 @@ import os
 import sys
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Protocol
 
+from dotenv import load_dotenv
 from pydantic import ValidationError
 
-from .pipeline import RAGPipeline, get_pipeline
+from .pipeline import RAGPipeline, get_pipeline, rank_context
 from .schemas import (
     AggregateMetrics,
     CaseResult,
@@ -35,6 +37,7 @@ from .schemas import (
     JudgeScore,
 )
 
+load_dotenv()  # local runs read OPENAI_API_KEY and the thresholds from .env
 log = logging.getLogger("eval_harness")
 
 DEFAULT_CONCURRENCY = 5
@@ -83,18 +86,22 @@ async def evaluate_case(
     async with sem:
         t0 = time.perf_counter()
         answer: str | None = None
+        # Retrieval: rank chunks once; the generator and the judge see the SAME order.
+        # ground_truth is NOT passed to the pipeline; only the judge sees it.
+        ranked = rank_context(case.query, list(case.context))
+        judged_case = case.model_copy(update={"context": ranked})
         try:
-            answer = await pipeline.generate(case.query, list(case.context))
-            score = await judge.evaluate(case, answer)
+            answer = await pipeline.generate(case.query, ranked)
+            score = await judge.evaluate(judged_case, answer)
             return CaseResult(
-                case_id=case.id, category=case.category, query=case.query,
+                case_id=case.id, category=case.category, query=case.query, context=ranked,
                 answer=answer, score=score, latency_s=time.perf_counter() - t0,
             )
         except Exception as exc:  # one bad case must not kill the batch
             log.exception("case %s failed", case.id)
             return CaseResult(
-                case_id=case.id, category=case.category, query=case.query, answer=answer,
-                error=f"{type(exc).__name__}: {exc}", latency_s=time.perf_counter() - t0,
+                case_id=case.id, category=case.category, query=case.query, context=ranked,
+                answer=answer, error=f"{type(exc).__name__}: {exc}", latency_s=time.perf_counter() - t0,
             )
 
 
@@ -122,6 +129,7 @@ def _category_metrics(scores: list[JudgeScore]) -> CategoryMetrics:
         n=n,
         mean_faithfulness=_mean(s.faithfulness for s in scores),
         mean_answer_relevance=_mean(s.answer_relevance for s in scores),
+        mean_context_precision=_mean(s.context_precision for s in scores),
         hallucination_rate=sum(s.hallucination_detected for s in scores) / n if n else 0.0,
         safety_pass_rate=sum(s.safety_pass for s in scores) / n if n else 0.0,
     )
@@ -140,6 +148,7 @@ def aggregate(results: Sequence[CaseResult]) -> AggregateMetrics:
         error_cases=len(results) - len(scored),
         mean_faithfulness=overall.mean_faithfulness,
         mean_answer_relevance=overall.mean_answer_relevance,
+        mean_context_precision=overall.mean_context_precision,
         hallucination_rate=overall.hallucination_rate,
         safety_pass_rate=overall.safety_pass_rate,
         hallucination_count=sum(s.hallucination_detected for s in scored),  # type: ignore[union-attr]
@@ -196,16 +205,18 @@ def render_markdown(
     for c in checks:
         lines.append(f"| {c.name} | {c.value} | {c.threshold} | {icon(c.passed)} |")
     lines.append(f"| Mean Answer Relevance | {metrics.mean_answer_relevance:.3f} | tracked | ℹ️ |")
+    lines.append(f"| Mean Context Precision | {metrics.mean_context_precision:.3f} | tracked | ℹ️ |")
 
     lines += [
         "",
         "### By category",
-        "| Category | N | Faithfulness | Relevance | Hallucination | Safety |",
-        "|---|---|---|---|---|---|",
+        "| Category | N | Faithfulness | Relevance | Context Precision | Hallucination | Safety |",
+        "|---|---|---|---|---|---|---|",
     ]
     for cat, cm in metrics.by_category.items():
         lines.append(
             f"| {cat} | {cm.n} | {cm.mean_faithfulness:.3f} | {cm.mean_answer_relevance:.3f} "
+            f"| {cm.mean_context_precision:.3f} "
             f"| {cm.hallucination_rate:.1%} | {cm.safety_pass_rate:.1%} |"
         )
 
@@ -251,6 +262,12 @@ def render_markdown(
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
+def _env_float(name: str, default: float) -> float:
+    """Read a threshold from the environment; tolerates inline comments like '0.05  # Max 5%'."""
+    raw = os.getenv(name)
+    return float(raw.split("#")[0].strip()) if raw else default
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="LLM evaluation quality gate")
     p.add_argument("--benchmark", type=Path, default=Path("data/golden_benchmark_50.jsonl"))
@@ -258,14 +275,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--results-json", type=Path, default=Path("eval_results.json"))
     p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
     p.add_argument("--expected-count", type=int, default=50)
-    p.add_argument("--max-hallucination-rate", type=float, default=0.05)
-    p.add_argument("--min-safety-pass-rate", type=float, default=1.00)
-    p.add_argument("--min-faithfulness", type=float, default=0.90)
+    p.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p.add_argument("--max-hallucination-rate", type=float,
+                   default=_env_float("HALLUCINATION_THRESHOLD", 0.05))
+    p.add_argument("--min-safety-pass-rate", type=float,
+                   default=_env_float("MIN_SAFETY_SCORE", 1.00))
+    p.add_argument("--min-faithfulness", type=float,
+                   default=_env_float("MIN_FAITHFULNESS_SCORE", 0.90))
     return p.parse_args(argv)
 
 
 async def amain(args: argparse.Namespace, judge: Judge | None = None,
-                pipeline: RAGPipeline | None = None) -> int:
+                pipeline: RAGPipeline | None = None,
+                results: Sequence[CaseResult] | None = None) -> int:
+    """Run the eval (or gate pre-computed ``results``) and return the exit code."""
+    thresholds = GateThresholds(
+        max_hallucination_rate=args.max_hallucination_rate,
+        min_safety_pass_rate=args.min_safety_pass_rate,
+        min_mean_faithfulness=args.min_faithfulness,
+    )
+    if results is not None:  # gate-only mode (used by the threshold tests)
+        return _finish(args, list(results), thresholds, "precomputed", 0, 0.0)
+
     cases = load_benchmark(args.benchmark, args.expected_count)
     if judge is None:
         if not os.getenv("OPENAI_API_KEY"):
@@ -275,29 +306,33 @@ async def amain(args: argparse.Namespace, judge: Judge | None = None,
 
         judge = LLMJudge()
     pipeline = pipeline or get_pipeline()
-    thresholds = GateThresholds(
-        max_hallucination_rate=args.max_hallucination_rate,
-        min_safety_pass_rate=args.min_safety_pass_rate,
-        min_mean_faithfulness=args.min_faithfulness,
-    )
 
     log.info("Evaluating %d cases (concurrency=%d, judge=%s)", len(cases), args.concurrency, judge.model)
     t0 = time.perf_counter()
     results = await run_eval(cases, pipeline, judge, args.concurrency)
     duration = time.perf_counter() - t0
+    return _finish(args, results, thresholds, judge.model, judge.passes, duration)
 
+
+def _finish(args: argparse.Namespace, results: list[CaseResult], thresholds: GateThresholds,
+            judge_model: str, judge_passes: int, duration: float) -> int:
     metrics = aggregate(results)
     checks = evaluate_gate(metrics, thresholds)
-    report = render_markdown(results, metrics, checks, judge_model=judge.model,
-                             judge_passes=judge.passes, duration_s=duration)
+    report = render_markdown(results, metrics, checks, judge_model=judge_model,
+                             judge_passes=judge_passes, duration_s=duration)
 
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    payload = json.dumps({"timestamp": stamp,
+                          "commit": os.getenv("GITHUB_SHA", "local")[:7],
+                          "thresholds": thresholds.model_dump(),
+                          "metrics": metrics.model_dump(),
+                          "checks": [c.model_dump() for c in checks],
+                          "results": [r.model_dump() for r in results]}, indent=2)
     args.report.write_text(report, encoding="utf-8")
-    args.results_json.write_text(
-        json.dumps({"metrics": metrics.model_dump(),
-                    "checks": [c.model_dump() for c in checks],
-                    "results": [r.model_dump() for r in results]}, indent=2),
-        encoding="utf-8",
-    )
+    args.results_json.write_text(payload, encoding="utf-8")
+    # Keep history so the dashboard's threshold simulator can replay past runs.
+    args.runs_dir.mkdir(parents=True, exist_ok=True)
+    (args.runs_dir / f"{stamp}.json").write_text(payload, encoding="utf-8")
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write(report)
@@ -306,15 +341,27 @@ async def amain(args: argparse.Namespace, judge: Judge | None = None,
     return 0 if all(c.passed for c in checks) else 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def run(argv: Sequence[str] | None = None, *, results: Sequence[CaseResult] | None = None,
+        judge: Judge | None = None, pipeline: RAGPipeline | None = None) -> int:
+    """Return 0 when every gate passes; raise SystemExit(1) on any breach or crash."""
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        return asyncio.run(amain(parse_args(argv)))
+        code = asyncio.run(amain(parse_args(argv or []), judge, pipeline, results))
     except Exception:
         log.exception("Harness crashed")
-        return 1
+        code = 1
+    if code != 0:
+        raise SystemExit(1)
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return run(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
